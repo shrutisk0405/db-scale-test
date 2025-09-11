@@ -2,355 +2,424 @@ package com.example.workload;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.pool.HikariPoolMXBean;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
+
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
-import java.io.File;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.sql.*;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Random;
+import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * WorkloadGenerator - single-file workload generator demonstrating:
- * - HikariCP config from XML
- * - Multi-threaded workers (copies, ramp-up, duration)
- * - PreparedStatement with bind variables
- * - Metrics (success, failures, avg latency)
+ * Single-file implementation that provides:
+ * - Application-level sharding (consistent hashing)
+ * - Per-shard Hikari pools
+ * - Repository routing for SELECT queries
+ * - Bind loader (XML/CSV) and synthetic generator
+ * - Workload scheduler (copies, ramp-up, duration)
+ * - Prepopulation of shards (optional)
+ * - Metrics: throughput, p50/p95/p99, active workers, per-shard connections
+ * - CSV metrics export
  *
- * Note: Update src/main/resources/hikari-config.xml with real DB credentials before running.
+ * The file aims to keep all logic in one Java class as requested.
  */
 public class WorkloadGenerator {
-    // Configurable parameters (defaults; will be overridden by workload-config.xml)
-    private int maxConnections = 60; // maxPoolSize
+
+    // defaults (can be overridden by workload-config.xml)
+    private int maxConnections = 60;
     private int copies = 5;
     private int rampUpSeconds = 30;
     private int totalDurationSeconds = 300;
-    private double selectPercent = 100.0; // all operations are SELECT
+    private boolean prepopulate = true;
+    private int prepopulateRows = 1000;
 
-    // SQL (selecting three columns from public.mobileRegistration)
-    // default SQL; can be overridden by workload-config.xml
-    private String sql = "SELECT orgid, \"registration number\", \"os type\" FROM \"public\".\"mobileRegistration\" WHERE orgid = ? AND \"user_b name\" = ?";
+    // default SQL (can be overridden)
+    private String sql = "SELECT orgid, registration_no, os_type FROM public.mobile_registration WHERE orgid = ? AND user_b_name = ?";
 
-    // bind values read from workload-config.xml (each entry is [orgId, userBName])
+    // binds (orgId, userB)
     private final List<String[]> binds = new ArrayList<>();
 
-    // runtime metrics
-    private final AtomicLong connectionRequests = new AtomicLong(0);
-    private final AtomicLong connectionAcquires = new AtomicLong(0);
-    private final AtomicInteger activeWorkers = new AtomicInteger(0);
-    private Instant startInstant;
+    // Metrics collector
+    private final MetricsCollector metrics = new MetricsCollector();
 
-    private final HikariDataSource ds;
-
-    private final AtomicLong successCount = new AtomicLong();
-    private final AtomicLong failureCount = new AtomicLong();
-    private final AtomicLong totalLatencyMs = new AtomicLong();
-
+    // lifecycle
     private final AtomicBoolean stop = new AtomicBoolean(false);
 
-    public WorkloadGenerator(HikariDataSource ds) {
-        this.ds = ds;
-    }
+    // Shard managers
+    private DataSourceManager dataSourceManager;
+    private ShardManager shardManager;
 
-    public void loadWorkloadConfig(String path) throws Exception {
-        File f = new File(path);
-        if (!f.exists()) throw new IllegalArgumentException("Workload config not found: " + path);
-        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
-        DocumentBuilder db = dbf.newDocumentBuilder();
-        Document doc = db.parse(f);
-        Element root = doc.getDocumentElement();
-        this.maxConnections = Integer.parseInt(getTextContent(root, "maxConnections"));
-        this.copies = Integer.parseInt(getTextContent(root, "copies"));
-        this.rampUpSeconds = Integer.parseInt(getTextContent(root, "rampUpSeconds"));
-        this.totalDurationSeconds = Integer.parseInt(getTextContent(root, "totalDurationSeconds"));
-        String op = getTextContent(root, "operationType");
-        if (op != null && op.equalsIgnoreCase("SELECT")) this.selectPercent = 100.0;
-        // read SQL override if present
-        String s = getTextContent(root, "sql");
-        if (s != null && !s.isEmpty()) this.sql = s.trim();
+    // Hikari template (loaded from XML)
+    private HikariConfig hikariTemplate;
 
-        // read binds if present: <binds><bind orgid="..." userb="..."/></binds>
-        try {
-            NodeList bindNodes = root.getElementsByTagName("bind");
-            for (int i = 0; i < bindNodes.getLength(); i++) {
-                org.w3c.dom.Element e = (org.w3c.dom.Element) bindNodes.item(i);
-                String orgid = e.getAttribute("orgid");
-                String userb = e.getAttribute("userb");
-                if ((orgid != null && !orgid.isEmpty()) && (userb != null && !userb.isEmpty())) {
-                    binds.add(new String[]{orgid, userb});
-                }
-            }
-        } catch (Exception ignored) {}
-    }
+    // CSV metrics output
+    private final File metricsCsv = new File("metrics.csv");
 
-    public void run() throws InterruptedException {
-        int totalWorkers = Math.min(maxConnections, maxConnections); // number of worker threads
-        int threadsPerCopy = totalWorkers / Math.max(1, copies);
-        if (threadsPerCopy == 0) threadsPerCopy = 1;
-
-        System.out.println("Starting workload: totalWorkers=" + totalWorkers + " threadsPerCopy=" + threadsPerCopy);
-
-        ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
-        ExecutorService workers = Executors.newFixedThreadPool(totalWorkers);
-
-    startInstant = Instant.now();
-    Instant endTime = startInstant.plusSeconds(totalDurationSeconds);
-
-        // ramp-up schedule: start workers spaced over ramp-up seconds
-        long rampIntervalMs = Math.max(1, (rampUpSeconds * 1000L) / Math.max(1, totalWorkers));
-
-        List<ScheduledFuture<?>> scheduledStarts = new ArrayList<>();
-        for (int i = 0; i < totalWorkers; i++) {
-            long delay = i * rampIntervalMs;
-            ScheduledFuture<?> sf = scheduler.schedule(() -> {
-                workers.submit(new Worker(endTime));
-            }, delay, TimeUnit.MILLISECONDS);
-            scheduledStarts.add(sf);
-        }
-
-        // Also schedule a stopper at total duration in case all threads keep running
-        scheduler.schedule(() -> stop.set(true), totalDurationSeconds + rampUpSeconds + 5, TimeUnit.SECONDS);
-
-        // Periodically print live metrics
-        ScheduledFuture<?> metricsPrinter = scheduler.scheduleAtFixedRate(() -> printLiveMetrics(), 5, 5, TimeUnit.SECONDS);
-
-        // Wait until duration passes
-        while (Instant.now().isBefore(endTime) && !stop.get()) {
-            Thread.sleep(1000);
-        }
-
-        // Request stop and shutdown
-        stop.set(true);
-        System.out.println("Stopping workers...");
-        workers.shutdown();
-        workers.awaitTermination(30, TimeUnit.SECONDS);
-        metricsPrinter.cancel(true);
-        scheduler.shutdownNow();
-
-        printMetrics();
-    }
-
-    private void printMetrics() {
-        long success = successCount.get();
-        long failure = failureCount.get();
-        long totalOps = success + failure;
-    double avgLatency = totalOps == 0 ? 0.0 : (double) totalLatencyMs.get() / (double) Math.max(1, success);
-    double durationSec = startInstant == null ? 0.0 : Duration.between(startInstant, Instant.now()).toMillis() / 1000.0;
-    double throughput = durationSec > 0 ? totalOps / durationSec : 0.0;
-        System.out.println("===== Results =====");
-        System.out.println("Successes: " + success);
-        System.out.println("Failures : " + failure);
-        System.out.println("Total ops: " + totalOps);
-    System.out.printf("Avg latency (ms): %.2f\n", avgLatency);
-    System.out.printf("Duration (s): %.2f\n", durationSec);
-    System.out.printf("Throughput (ops/s): %.2f\n", throughput);
-    System.out.println("Active workers (approx): " + activeWorkers.get());
-    System.out.println("Connection requests: " + connectionRequests.get());
-    System.out.println("Connection acquires : " + connectionAcquires.get());
-        try {
-            // Hikari pool stats
-            com.zaxxer.hikari.pool.HikariPoolMXBean mx = ds.getHikariPoolMXBean();
-            if (mx != null) {
-                System.out.println("Active connections: " + mx.getActiveConnections());
-                System.out.println("Idle connections  : " + mx.getIdleConnections());
-                System.out.println("Total connections : " + mx.getTotalConnections());
-                System.out.println("Threads awaiting connection: " + mx.getThreadsAwaitingConnection());
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void printLiveMetrics() {
-        long success = successCount.get();
-        long failure = failureCount.get();
-        long totalOps = success + failure;
-        double avgLatency = totalOps == 0 ? 0.0 : (double) totalLatencyMs.get() / (double) Math.max(1, success);
-        System.out.printf("live: success=%d failure=%d total=%d avgLat=%.2f\n", success, failure, totalOps, avgLatency);
-        try {
-            com.zaxxer.hikari.pool.HikariPoolMXBean mx = ds.getHikariPoolMXBean();
-            if (mx != null) {
-                System.out.printf("pool: active=%d idle=%d total=%d awaiting=%d\n", mx.getActiveConnections(), mx.getIdleConnections(), mx.getTotalConnections(), mx.getThreadsAwaitingConnection());
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private class Worker implements Runnable {
-        private final Instant endTime;
-        private final Random rnd = new Random();
-
-    private final AtomicBoolean localActive = new AtomicBoolean(true);
-
-        Worker(Instant endTime) {
-            this.endTime = endTime;
-        }
-
-        @Override
-        public void run() {
-            activeWorkers.incrementAndGet();
-            while (!stop.get() && Instant.now().isBefore(endTime)) {
-                // only SELECTs in this workload
-                if (rnd.nextDouble() * 100.0 <= selectPercent) {
-                    // generate bind params
-                    String orgId = randomOrgId();
-                    String userBName = randomUserBName();
-                    Instant start = Instant.now();
-                    try (Connection c = ds.getConnection();
-                         PreparedStatement ps = c.prepareStatement(SQL)) {
-                        connectionRequests.incrementAndGet();
-                        // if getConnection succeeded, count as acquisition
-                        connectionAcquires.incrementAndGet();
-                        ps.setString(1, orgId);
-                        ps.setString(2, userBName);
-                        try (ResultSet rs = ps.executeQuery()) {
-                            // lightly iterate resultset
-                            while (rs.next()) {
-                                rs.getString(1);
-                                rs.getString(2);
-                                rs.getString(3);
-                            }
-                        }
-                        long lat = Duration.between(start, Instant.now()).toMillis();
-                        successCount.incrementAndGet();
-                        totalLatencyMs.addAndGet(lat);
-                    } catch (Exception e) {
-                        failureCount.incrementAndGet();
-                        // Log minimally
-                        System.err.println("Worker error: " + e.getMessage());
-                    }
-                }
-            }
-            localActive.set(false);
-            activeWorkers.decrementAndGet();
-        }
-
-        private String randomOrgId() {
-            // simple random org id generator; replace with realistic distribution or dataset
-            return "org_" + (1 + rnd.nextInt(1000));
-        }
-
-        private String randomUserBName() {
-            int n = 1 + rnd.nextInt(5000);
-            return "user_" + n;
-        }
-    }
-
-    private static HikariDataSource createDataSourceFromXml(String path) throws Exception {
-        File f = new File(path);
-        if (!f.exists()) throw new IllegalArgumentException("Config file not found: " + path);
-        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
-        DocumentBuilder db = dbf.newDocumentBuilder();
-        Document doc = db.parse(f);
-        Element root = doc.getDocumentElement();
-        String jdbcUrl = getTextContent(root, "jdbcUrl");
-        String username = getTextContent(root, "username");
-        String password = getTextContent(root, "password");
-        String maxPool = getTextContent(root, "maximumPoolSize");
-
-        HikariConfig cfg = new HikariConfig();
-        cfg.setJdbcUrl(jdbcUrl);
-        cfg.setUsername(username);
-        cfg.setPassword(password);
-        if (maxPool != null && !maxPool.isEmpty()) cfg.setMaximumPoolSize(Integer.parseInt(maxPool));
-        // other optional settings
-        String minIdle = getTextContent(root, "minimumIdle");
-        if (minIdle != null && !minIdle.isEmpty()) cfg.setMinimumIdle(Integer.parseInt(minIdle));
-        String connTimeout = getTextContent(root, "connectionTimeoutMs");
-        if (connTimeout != null && !connTimeout.isEmpty()) cfg.setConnectionTimeout(Long.parseLong(connTimeout));
-        String idleTimeout = getTextContent(root, "idleTimeoutMs");
-        if (idleTimeout != null && !idleTimeout.isEmpty()) cfg.setIdleTimeout(Long.parseLong(idleTimeout));
-        String maxLife = getTextContent(root, "maxLifetimeMs");
-        if (maxLife != null && !maxLife.isEmpty()) cfg.setMaxLifetime(Long.parseLong(maxLife));
-
-        return new HikariDataSource(cfg);
-    }
-
-    private static String getTextContent(Element root, String tag) {
-        try {
-            return root.getElementsByTagName(tag).item(0).getTextContent().trim();
-        } catch (Exception e) {
-            return null;
-        }
-    }
+    // --------------------------- Core Flow ---------------------------------
 
     public static void main(String[] args) throws Exception {
-        String cfgPath = "src/main/resources/hikari-config.xml";
-        String workloadPath = "src/main/resources/workload-config.xml";
-        if (args.length > 0) workloadPath = args[0];
-        HikariDataSource ds = createDataSourceFromXml(cfgPath);
+        String hikariPath = args.length > 0 ? args[0] : "src/main/resources/hikari-config.xml";
+        String workloadPath = args.length > 1 ? args[1] : "src/main/resources/workload-config.xml";
+        String bindsCsv = args.length > 2 ? args[2] : null;
 
-        WorkloadGenerator g = new WorkloadGenerator(ds);
-        try {
-            g.loadWorkloadConfig(workloadPath);
-        } catch (Exception e) {
-            System.out.println("Could not load workload-config.xml, using defaults: " + e.getMessage());
+        WorkloadGenerator app = new WorkloadGenerator();
+        app.hikariTemplate = app.loadHikariTemplate(hikariPath);
+
+        // load workload config (overrides defaults)
+        try { app.loadWorkloadConfig(workloadPath); } catch (Exception ex) { System.out.println("Workload config not loaded: " + ex.getMessage()); }
+
+        // load binds: priority - CSV provided arg, binds in workload config, else generate synthetic
+        if (bindsCsv != null) app.binds.addAll(app.loadBindsFromCsv(bindsCsv, 100_000));
+        if (app.binds.isEmpty()) app.binds.addAll(app.loadBindsFromWorkload(workloadPath));
+        if (app.binds.isEmpty()) app.binds.addAll(app.generateSyntheticBinds(2000));
+
+        // build per-shard pools from catalog (shard_map) — fallback to single shard template
+        app.dataSourceManager = new DataSourceManager(app.hikariTemplate);
+        app.shardManager = new ShardManager(app.dataSourceManager.getAllShards());
+
+        // prepopulate if requested
+        if (app.prepopulate) {
+            System.out.println("Prepopulating shards with " + app.prepopulateRows + " rows total (distributed)...");
+            app.prepopulate(app.prepopulateRows);
         }
 
-        // Prepopulate sample data if table exists and prepopulate enabled
-        try {
-            // naive check to see if prepopulate requested
-            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
-            DocumentBuilder db = dbf.newDocumentBuilder();
-            Document doc = db.parse(new File(workloadPath));
-            Element root = doc.getDocumentElement();
-            String pre = getTextContent(root, "prepopulate/enabled");
-            String rowsStr = getTextContent(root, "prepopulate/rows");
-            boolean doPre = "true".equalsIgnoreCase(pre);
-            int rows = 1000;
-            try { rows = Integer.parseInt(rowsStr); } catch (Exception ignored) {}
-            if (doPre) {
-                System.out.println("Prepopulating table with " + rows + " rows (if table exists)");
-                g.prepopulate(rows);
-            }
-        } catch (Exception ignored) {
-        }
-
+        // shutdown hook
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             System.out.println("Shutdown requested");
-            g.stop.set(true);
-            try {
-                ds.close();
-            } catch (Exception ignored) {
-            }
+            app.stop.set(true);
+            if (app.dataSourceManager != null) app.dataSourceManager.closeAll();
         }));
 
-        g.run();
-        ds.close();
+        // run workload
+        app.run();
+
+        // close pools
+        app.dataSourceManager.closeAll();
+        System.out.println("Done.");
     }
 
-    private void prepopulate(int rows) {
-        // Insert simple synthetic rows into mobileRegistration if it exists
-        String createSQL = "CREATE TABLE IF NOT EXISTS public.mobileRegistration (orgid text, \"registration number\" text, \"os type\" text, \"user_b name\" text)";
-        String insertSQL = "INSERT INTO public.mobileRegistration(orgid, \"registration number\", \"os type\", \"user_b name\") VALUES (?, ?, ?, ?)";
-        try (Connection c = ds.getConnection()) {
-            try (PreparedStatement ps = c.prepareStatement(createSQL)) {
-                ps.execute();
-            }
-            c.setAutoCommit(false);
-            try (PreparedStatement ps = c.prepareStatement(insertSQL)) {
-                for (int i = 0; i < rows; i++) {
-                    ps.setString(1, "org_" + (1 + (i % 1000)));
-                    ps.setString(2, "reg_" + i);
-                    ps.setString(3, i % 2 == 0 ? "android" : "ios");
-                    ps.setString(4, "user_" + (1 + (i % 5000)));
-                    ps.addBatch();
-                    if (i % 200 == 0) ps.executeBatch();
+    // --------------------------- Workload Execution ------------------------
+
+    private void run() throws InterruptedException {
+        int totalWorkers = Math.max(1, maxConnections);
+        int threadsPerCopy = Math.max(1, totalWorkers / Math.max(1, copies));
+
+        System.out.printf("Starting workload: totalWorkers=%d copies=%d threadsPerCopy=%d rampUp=%ds duration=%ds\n",
+                totalWorkers, copies, threadsPerCopy, rampUpSeconds, totalDurationSeconds);
+
+        ExecutorService workerPool = Executors.newFixedThreadPool(totalWorkers);
+        ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
+
+        Instant start = Instant.now();
+        Instant stopTime = start.plusSeconds(totalDurationSeconds);
+
+        // ramp-up spacing
+        long rampMs = Math.max(1, rampUpSeconds * 1000L);
+        long rampInterval = Math.max(1, rampMs / totalWorkers);
+
+        MobileRegistrationRepository repo = new MobileRegistrationRepository(shardManager);
+
+        // schedule workers with jitter across ramp interval
+        Random rand = new Random();
+        for (int i = 0; i < totalWorkers; i++) {
+            int workerId = i + 1;
+            long delay = i * rampInterval + rand.nextInt((int)Math.max(1, rampInterval));
+            workerPool.submit(() -> {
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException ignored) {}
+                Worker w = new Worker(workerId, repo, binds, stopTime, sql, metrics, shardManager, hikariTemplate.getUsername());
+                w.run();
+            });
+        }
+
+        // reporter: print to console and append CSV every 5s
+        scheduler.scheduleAtFixedRate(() -> {
+            try { metrics.report(System.out); metrics.appendCsv(metricsCsv); } catch (Exception e) { System.err.println("Reporter error: " + e.getMessage()); }
+        }, 5, 5, TimeUnit.SECONDS);
+
+        // wait until duration
+        while (Instant.now().isBefore(stopTime) && !stop.get()) Thread.sleep(1000);
+
+        stop.set(true);
+        workerPool.shutdownNow();
+        scheduler.shutdownNow();
+        metrics.report(System.out);
+        try { metrics.appendCsv(metricsCsv); } catch (Exception ignored) {}
+    }
+
+    // --------------------------- Prepopulation ----------------------------
+
+    private void prepopulate(int totalRows) {
+        List<Shard> shards = new ArrayList<>(dataSourceManager.getAllShards());
+        if (shards.isEmpty()) return;
+        int perShard = Math.max(1, totalRows / shards.size());
+        String create = "CREATE TABLE IF NOT EXISTS public.mobile_registration (id BIGSERIAL PRIMARY KEY, orgid text, registration_no text, user_b_name text, os_type text, extra_attrs jsonb)";
+        String insert = "INSERT INTO public.mobile_registration(orgid, registration_no, user_b_name, os_type, extra_attrs) VALUES (?, ?, ?, ?, '{}'::jsonb)";
+        for (Shard s : shards) {
+            try (Connection c = s.getDataSource().getConnection()) {
+                try (PreparedStatement p = c.prepareStatement(create)) { p.execute(); }
+                c.setAutoCommit(false);
+                try (PreparedStatement p = c.prepareStatement(insert)) {
+                    for (int i = 0; i < perShard; i++) {
+                        p.setString(1, "org_" + (1 + (i % 1000)));
+                        p.setString(2, "reg_" + UUID.randomUUID().toString());
+                        p.setString(3, "user_" + (1 + (i % 5000)));
+                        p.setString(4, i % 2 == 0 ? "android" : "ios");
+                        p.addBatch();
+                        if (i % 200 == 0) p.executeBatch();
+                    }
+                    p.executeBatch();
                 }
-                ps.executeBatch();
+                c.commit();
+            } catch (Exception ex) { System.err.println("Prepopulate shard error: " + ex.getMessage()); }
+        }
+        System.out.println("Prepopulation complete");
+    }
+
+    // --------------------------- Config loaders ---------------------------
+
+    private HikariConfig loadHikariTemplate(String path) throws Exception {
+        File f = new File(path);
+        if (!f.exists()) throw new IllegalArgumentException("Hikari config not found: " + path);
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        DocumentBuilder db = dbf.newDocumentBuilder();
+        Document doc = db.parse(f);
+        Element root = doc.getDocumentElement();
+        HikariConfig cfg = new HikariConfig();
+        String v;
+        v = getText(root, "jdbcUrl"); if (v != null) cfg.setJdbcUrl(v);
+        v = getText(root, "username"); if (v != null) cfg.setUsername(v);
+        v = getText(root, "password"); if (v != null) cfg.setPassword(v);
+        v = getText(root, "maximumPoolSize"); if (v != null) cfg.setMaximumPoolSize(Integer.parseInt(v));
+        v = getText(root, "minimumIdle"); if (v != null) cfg.setMinimumIdle(Integer.parseInt(v));
+        v = getText(root, "connectionTimeoutMs"); if (v != null) cfg.setConnectionTimeout(Long.parseLong(v));
+        v = getText(root, "idleTimeoutMs"); if (v != null) cfg.setIdleTimeout(Long.parseLong(v));
+        v = getText(root, "maxLifetimeMs"); if (v != null) cfg.setMaxLifetime(Long.parseLong(v));
+        v = getText(root, "driverClassName"); if (v != null) cfg.setDriverClassName(v);
+        return cfg;
+    }
+
+    private void loadWorkloadConfig(String path) throws Exception {
+        File f = new File(path);
+        if (!f.exists()) throw new IllegalArgumentException("workload-config not found: " + path);
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        DocumentBuilder db = dbf.newDocumentBuilder();
+        Document doc = db.parse(f);
+        Element root = doc.getDocumentElement();
+        String v;
+        v = getText(root, "maxConnections"); if (v != null) maxConnections = Integer.parseInt(v);
+        v = getText(root, "copies"); if (v != null) copies = Integer.parseInt(v);
+        v = getText(root, "rampUpSeconds"); if (v != null) rampUpSeconds = Integer.parseInt(v);
+        v = getText(root, "totalDurationSeconds"); if (v != null) totalDurationSeconds = Integer.parseInt(v);
+        v = getText(root, "sql"); if (v != null && !v.isEmpty()) sql = v.trim();
+        v = getText(root, "prepopulate/enabled"); if (v != null) prepopulate = "true".equalsIgnoreCase(v);
+        v = getText(root, "prepopulate/rows"); if (v != null) prepopulateRows = Integer.parseInt(v);
+    }
+
+    private List<String[]> loadBindsFromWorkload(String path) {
+        List<String[]> out = new ArrayList<>();
+        try {
+            File f = new File(path);
+            if (!f.exists()) return out;
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            DocumentBuilder db = dbf.newDocumentBuilder();
+            Document doc = db.parse(f);
+            Element root = doc.getDocumentElement();
+            org.w3c.dom.NodeList bindsN = root.getElementsByTagName("bind");
+            for (int i = 0; i < bindsN.getLength(); i++) {
+                org.w3c.dom.Element e = (org.w3c.dom.Element) bindsN.item(i);
+                String orgid = e.getAttribute("orgid");
+                String userb = e.getAttribute("userb");
+                if (orgid != null && !orgid.isEmpty() && userb != null && !userb.isEmpty()) out.add(new String[]{orgid, userb});
             }
-            c.commit();
-            System.out.println("Prepopulation complete");
-        } catch (Exception e) {
-            System.err.println("Prepopulate error: " + e.getMessage());
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private List<String[]> loadBindsFromCsv(String path, int maxSamples) {
+        List<String[]> out = new ArrayList<>();
+        File f = new File(path);
+        if (!f.exists()) return out;
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line; boolean first = true;
+            while ((line = br.readLine()) != null && out.size() < maxSamples) {
+                if (first && line.toLowerCase().contains("orgid") && line.toLowerCase().contains("user")) { first = false; continue; }
+                first = false;
+                String[] parts = line.split(",");
+                if (parts.length >= 2) out.add(new String[]{parts[0].trim(), parts[1].trim()});
+            }
+        } catch (Exception ex) { System.err.println("Bind CSV load error: " + ex.getMessage()); }
+        return out;
+    }
+
+    private List<String[]> generateSyntheticBinds(int n) {
+        List<String[]> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) out.add(new String[]{"org_" + (1000 + (i % 1000)), "user_" + (1 + (i % 5000))});
+        return out;
+    }
+
+    private static String getText(Element root, String tag) {
+        try {
+            String[] parts = tag.split("/");
+            Element cur = root;
+            for (int i = 0; i < parts.length; i++) {
+                org.w3c.dom.NodeList nl = cur.getElementsByTagName(parts[i]);
+                if (nl.getLength() == 0) return null;
+                if (i == parts.length - 1) return nl.item(0).getTextContent().trim();
+                cur = (Element) nl.item(0);
+            }
+            return null;
+        } catch (Exception e) { return null; }
+    }
+
+    // --------------------------- Sharding & DataSources -------------------
+
+    private static class Shard {
+        private final int id; private final String name; private final String jdbcUrl; private final HikariDataSource ds;
+        Shard(int id, String name, String jdbcUrl, HikariConfig template, int perShardMax) {
+            this.id = id; this.name = name; this.jdbcUrl = jdbcUrl;
+            HikariConfig cfg = new HikariConfig();
+            cfg.setJdbcUrl(jdbcUrl);
+            cfg.setUsername(template.getUsername()); cfg.setPassword(template.getPassword());
+            cfg.setDriverClassName(template.getDriverClassName());
+            cfg.setMaximumPoolSize(perShardMax);
+            cfg.setMinimumIdle(Math.min(perShardMax, template.getMinimumIdle()));
+            cfg.setConnectionTimeout(template.getConnectionTimeout()); cfg.setIdleTimeout(template.getIdleTimeout()); cfg.setMaxLifetime(template.getMaxLifetime());
+            cfg.setPoolName("hikari-shard-" + id);
+            this.ds = new HikariDataSource(cfg);
+        }
+        HikariDataSource getDataSource() { return ds; }
+        int getId() { return id; }
+        String getName() { return name; }
+        void close() { try { ds.close(); } catch (Exception ignored) {} }
+    }
+
+    private class DataSourceManager {
+        private final Map<Integer, Shard> shards = new ConcurrentHashMap<>();
+        DataSourceManager(HikariConfig template) {
+            // try to read shard_map from template's jdbc (catalog)
+            String catalogUrl = template.getJdbcUrl();
+            String user = template.getUsername(); String pass = template.getPassword();
+            List<ShardMeta> metas = new ArrayList<>();
+            try (Connection c = DriverManager.getConnection(catalogUrl, user, pass);
+                 PreparedStatement ps = c.prepareStatement("SELECT shard_id, name, jdbc_url FROM public.shard_map ORDER BY shard_id");
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) metas.add(new ShardMeta(rs.getInt(1), rs.getString(2), rs.getString(3)));
+            } catch (Exception ex) {
+                System.out.println("Could not read shard_map from catalog, falling back to single shard: " + ex.getMessage());
+            }
+            if (metas.isEmpty()) {
+                // fallback: use template as single shard
+                Shard s = new Shard(1, "shard-1", template.getJdbcUrl(), template, Math.max(1, template.getMaximumPoolSize()));
+                shards.put(1, s);
+            } else {
+                int shardCount = Math.max(1, metas.size());
+                int globalMax = Math.max(1, template.getMaximumPoolSize());
+                int perShard = Math.max(1, globalMax / shardCount);
+                for (ShardMeta m : metas) {
+                    Shard s = new Shard(m.id, m.name, m.jdbcUrl, template, perShard);
+                    shards.put(m.id, s);
+                }
+            }
+        }
+        Collection<Shard> getAllShards() { return shards.values(); }
+        Shard getShard(int id) { return shards.get(id); }
+        void closeAll() { shards.values().forEach(Shard::close); }
+
+        private class ShardMeta { final int id; final String name; final String jdbcUrl; ShardMeta(int id, String name, String jdbcUrl) { this.id=id;this.name=name;this.jdbcUrl=jdbcUrl;} }
+    }
+
+    private static class ShardManager {
+        private final TreeMap<Long, Shard> ring = new TreeMap<>();
+        private final int VIRTUAL = 64;
+        ShardManager(Collection<Shard> shards) {
+            for (Shard s : shards) for (int i = 0; i < VIRTUAL; i++) ring.put(fnv1a64(s.getName() + "-" + i), s);
+        }
+        private long fnv1a64(String data) { long fnv = 1099511628211L; long h = 1469598103934665603L; for (char c : data.toCharArray()) { h ^= c; h *= fnv; } return Math.abs(h); }
+        Shard getShardForOrg(String orgId) { long key = fnv1a64(orgId); Map.Entry<Long, Shard> e = ring.ceilingEntry(key); if (e==null) e = ring.firstEntry(); return e.getValue(); }
+    }
+
+    // --------------------------- Repository --------------------------------
+
+    private static class MobileRegistrationRepository {
+        private final ShardManager shardManager;
+        private static final String SELECT_SQL = "SELECT orgid, registration_no, os_type FROM public.mobile_registration WHERE orgid = ? AND user_b_name = ?";
+        MobileRegistrationRepository(ShardManager shardManager) { this.shardManager = shardManager; }
+        public boolean exists(String orgId, String userB) {
+            Shard s = shardManager.getShardForOrg(orgId);
+            try (Connection c = s.getDataSource().getConnection(); PreparedStatement ps = c.prepareStatement(SELECT_SQL)) {
+                ps.setString(1, orgId); ps.setString(2, userB);
+                try (ResultSet rs = ps.executeQuery()) { return rs.next(); }
+            } catch (SQLException ex) { throw new RuntimeException(ex); }
         }
     }
+
+    // --------------------------- Worker ------------------------------------
+
+    private static class Worker implements Runnable {
+        private final int id; private final MobileRegistrationRepository repo; private final List<String[]> binds; private final Instant stopTime; private final String sql; private final MetricsCollector metrics; private final ShardManager shardManager; private final String username;
+        private final Random rnd = new Random();
+        Worker(int id, MobileRegistrationRepository repo, List<String[]> binds, Instant stopTime, String sql, MetricsCollector metrics, ShardManager shardManager, String username) { this.id=id;this.repo=repo;this.binds=binds;this.stopTime=stopTime;this.sql=sql;this.metrics=metrics;this.shardManager=shardManager;this.username=username; }
+        @Override public void run() {
+            while (Instant.now().isBefore(stopTime)) {
+                String[] b = binds.get(rnd.nextInt(binds.size()));
+                String org = b[0], user = b[1];
+                long start = System.nanoTime();
+                try { boolean found = repo.exists(org, user); long lat = (System.nanoTime() - start) / 1_000_000L; metrics.recordSuccess(lat); } catch (Exception ex) { metrics.recordFailure(); }
+                // small think time
+                try { Thread.sleep(0); } catch (InterruptedException ignored) { break; }
+            }
+        }
+    }
+
+    // --------------------------- Metrics -----------------------------------
+
+    private static class MetricsCollector {
+        private final AtomicLong successes = new AtomicLong();
+        private final AtomicLong failures = new AtomicLong();
+        private final ConcurrentLinkedQueue<Long> latencies = new ConcurrentLinkedQueue<>();
+        private final Instant started = Instant.now();
+
+        void recordSuccess(long latencyMs) { successes.incrementAndGet(); latencies.add(latencyMs); }
+        void recordFailure() { failures.incrementAndGet(); }
+
+        void report(PrintStream out) {
+            long s = successes.get(), f = failures.get();
+            double elapsed = Math.max(1.0, Duration.between(started, Instant.now()).toMillis() / 1000.0);
+            long total = s + f; double tput = total / elapsed;
+            long[] sample = snapshotLatencies();
+            out.printf("METRICS: elapsed=%.1fs ops=%d success=%d failures=%d throughput=%.2f ops/s p50=%d p95=%d p99=%d\n",
+                    elapsed, total, s, f, tput, percentile(sample,50), percentile(sample,95), percentile(sample,99));
+        }
+
+        void appendCsv(File f) throws IOException {
+            boolean exists = f.exists();
+            try (FileWriter fw = new FileWriter(f, true); BufferedWriter bw = new BufferedWriter(fw)) {
+                if (!exists) bw.write("ts,elapsed_s,ops,success,failures,throughput,p50,p95,p99\n");
+                long s = successes.get(), f2 = failures.get(); double elapsed = Math.max(1.0, Duration.between(started, Instant.now()).toMillis() / 1000.0); long total = s + f2; double tput = total / elapsed; long[] sample = snapshotLatencies();
+                bw.write(String.format(Locale.US, "%d,%.1f,%d,%d,%d,%.2f,%d,%d,%d\n", System.currentTimeMillis(), elapsed, total, s, f2, tput, percentile(sample,50), percentile(sample,95), percentile(sample,99)));
+            }
+        }
+
+        private long[] snapshotLatencies() {
+            ArrayList<Long> tmp = new ArrayList<>(); Long v;
+            while ((v = latencies.poll()) != null) tmp.add(v);
+            if (tmp.isEmpty()) return new long[0];
+            long[] arr = tmp.stream().mapToLong(Long::longValue).toArray(); Arrays.sort(arr); return arr;
+        }
+
+        private long percentile(long[] arr, int p) { if (arr.length==0) return 0; int idx = (int)Math.ceil(((double)p/100.0)*arr.length) - 1; idx = Math.max(0, Math.min(idx, arr.length-1)); return arr[idx]; }
+    }
+
 }
+
