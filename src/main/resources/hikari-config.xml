@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <!-- Replace these values with your Postgres credentials. Keep this file secure. -->
+  <jdbcUrl>jdbc:postgresql://localhost:5432/your_database</jdbcUrl>
+  <username>your_username</username>
+  <password>your_password</password>
+  <maximumPoolSize>60</maximumPoolSize>
+  <minimumIdle>5</minimumIdle>
+  <connectionTimeoutMs>30000</connectionTimeoutMs>
+  <idleTimeoutMs>600000</idleTimeoutMs>
+  <maxLifetimeMs>1800000</maxLifetimeMs>
+</config>
