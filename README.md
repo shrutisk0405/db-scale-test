@@ -82,16 +82,4 @@ mvn clean package -DskipTests
 java -jar target/db-scale-workload-1.0.0-jar-with-dependencies.jar src/main/resources/hikari-config.xml src/main/resources/workload-config.xml
 ```
 
-Notes & safety
-- The runner can execute DDL and INSERT statements when prepopulate is enabled — do NOT run prepopulate against production databases.
-- Percentile calculations are approximate and sample-based; switch to HDRHistogram for high-fidelity p99 under load.
-- If your environment uses multiple shards, verify `public.shard_map` entries are correct and reachable from the catalog JDBC URL.
 
-Want me to push this repository to GitHub for you?
-- I can push if you provide the remote URL, or run the following locally:
-```powershell
-cd "c:\Users\shrut\OneDrive\Desktop\db scale\db-scale-workload"
-git add README.md
-git commit -m "docs: add workflow, metrics, and smoke-test instructions"
-git push
-```
